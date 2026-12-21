@@ -47,6 +47,16 @@ object Notifications {
             .setContentIntent(openApp(context))
             .build()
 
+    /** Progresso como notificação comum, quando o Android não permite o modo "primeiro plano". */
+    fun showProgress(context: Context, text: String, done: Int, total: Int) {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        NotificationManagerCompat.from(context).notify(ID_PROGRESS, progress(context, text, done, total))
+    }
+
+    fun cancelProgress(context: Context) = NotificationManagerCompat.from(context).cancel(ID_PROGRESS)
+
     fun show(context: Context, id: Int, title: String, text: String, startAnalysis: Boolean = false, actionLabel: String? = null) {
         if (context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
             android.os.Build.VERSION.SDK_INT >= 33

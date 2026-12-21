@@ -27,8 +27,8 @@ android {
         applicationId = "app.midiasync.od"
         minSdk = 30          // Android 11+: necessário para a lixeira do sistema (MediaStore.createTrashRequest)
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.0.1"
         buildConfigField("String", "DEFAULT_CLIENT_ID", "\"$defaultClientId\"")
         manifestPlaceholders["appAuthRedirectScheme"] = "app.midiasync.od"
     }

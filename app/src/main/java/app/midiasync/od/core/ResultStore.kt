@@ -54,5 +54,15 @@ class ResultStore(private val file: File) {
                 current != null &&
                 current.size == v.size &&
                 current.modifiedSec == v.modifiedSec
+
+        /**
+         * Para retomar uma análise pausada: reaproveita confirmações ainda válidas e qualquer
+         * resultado já obtido NESTA rodada, desde que o arquivo não tenha mudado.
+         * O reaproveitamento nunca transforma um resultado em CONFIRMED.
+         */
+        fun canReuse(v: Verdict, current: LocalFile?, now: Long, runStartedAt: Long): Boolean =
+            isStillValid(v, current, now) ||
+                (v.checkedAtMillis >= runStartedAt && now - v.checkedAtMillis in 0..VALIDITY_MILLIS &&
+                    current != null && current.size == v.size && current.modifiedSec == v.modifiedSec)
     }
 }

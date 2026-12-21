@@ -16,6 +16,7 @@ import app.midiasync.od.Settings
 import app.midiasync.od.auth.AuthManager
 import app.midiasync.od.core.ByteSource
 import app.midiasync.od.core.LocalFile
+import app.midiasync.od.core.RemoteCache
 import app.midiasync.od.core.RemoteFile
 import app.midiasync.od.core.ResultStore
 import app.midiasync.od.core.Status
@@ -42,20 +43,44 @@ class AnalysisWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
         val auth = AuthManager(ctx)
         val graph = GraphClient(auth)
 
-        fun fg(text: String, done: Int, total: Int) = ForegroundInfo(
-            Notifications.ID_PROGRESS, Notifications.progress(ctx, text, done, total),
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-        )
+        val prefs = ctx.getSharedPreferences("analysis", Context.MODE_PRIVATE)
+        val runStartedAt = prefs.getLong("runStartedAt", System.currentTimeMillis())
+
+        // O Android 12+ pode recusar o modo "primeiro plano" (ex.: se a análise começou com o app fora da tela).
+        // Nesse caso seguimos como tarefa comum: o sistema pausa a cada ~10 min e o WorkManager retoma sozinho,
+        // aproveitando o que já foi verificado nesta mesma rodada.
+        var foregroundAllowed = true
+        suspend fun showProgress(text: String, done: Int, total: Int) {
+            if (foregroundAllowed) {
+                try {
+                    setForeground(
+                        ForegroundInfo(
+                            Notifications.ID_PROGRESS, Notifications.progress(ctx, text, done, total),
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                        )
+                    )
+                    return
+                } catch (e: Exception) {
+                    foregroundAllowed = false
+                }
+            }
+            Notifications.showProgress(ctx, text, done, total)
+        }
 
         try {
-            setForeground(fg("Lendo a lista de arquivos do OneDrive…", 0, 0))
+            showProgress("Lendo a lista de arquivos do OneDrive…", 0, 0)
             setProgress(workDataOf(K_PHASE to "Lendo a lista de arquivos do OneDrive…"))
 
-            val (folderId, folderName) = graph.resolveFolder(settings.remoteFolder)
-            val remote: List<RemoteFile> = graph.listAll(folderId, folderName) { n ->
-                setProgressAsync(workDataOf(K_PHASE to "Lendo o OneDrive: $n arquivos encontrados…"))
+            val remoteCache = RemoteCache(File(ctx.filesDir, "remote.tsv"))
+            val remote: List<RemoteFile> = remoteCache.load(runStartedAt) ?: run {
+                val (folderId, folderName) = graph.resolveFolder(settings.remoteFolder)
+                val list = graph.listAll(folderId, folderName) { n ->
+                    setProgressAsync(workDataOf(K_PHASE to "Lendo o OneDrive: $n arquivos encontrados…"))
+                }
+                if (list.isEmpty()) error("A pasta \"$folderName\" do OneDrive está vazia. Confira a pasta nas Configurações.")
+                remoteCache.save(runStartedAt, list)
+                list
             }
-            if (remote.isEmpty()) error("A pasta \"$folderName\" do OneDrive está vazia. Confira a pasta nas Configurações.")
 
             val local = LocalMedia(ctx).older(settings.ageDays, settings.localFolders).sortedBy { it.takenMillis }
             val now = System.currentTimeMillis()
@@ -70,20 +95,21 @@ class AnalysisWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
             val verifier = Verifier(remote, settings.mode, source)
 
             local.forEachIndexed { index, f ->
-                if (isStopped) { store.save(results.values); return@withContext Result.failure() }
+                if (isStopped) { store.save(results.values + leftovers(previous, results)); return@withContext Result.retry() }
                 val prev = previous[f.id]
-                val v = if (prev != null && ResultStore.isStillValid(prev, f, now)) prev else verifier.verify(f)
+                val v = if (prev != null && ResultStore.canReuse(prev, f, now, runStartedAt)) prev else verifier.verify(f)
                 results[f.id] = v
                 if (index % 10 == 0 || index == local.size - 1) {
                     val text = "${index + 1} de ${local.size}: ${f.name}"
                     setProgress(workDataOf(K_PHASE to text, K_DONE to index + 1, K_TOTAL to local.size))
-                    setForeground(fg(text, index + 1, local.size))
+                    showProgress(text, index + 1, local.size)
                 }
                 if (index % 25 == 0) store.save(results.values)
             }
             store.save(results.values)
-            ctx.getSharedPreferences("analysis", Context.MODE_PRIVATE).edit()
-                .putLong("finishedAt", System.currentTimeMillis()).putString("error", null).apply()
+            remoteCache.clear()
+            Notifications.cancelProgress(ctx)
+            prefs.edit().putLong("finishedAt", System.currentTimeMillis()).putString("error", null).apply()
 
             val ok = results.values.count { it.status == Status.CONFIRMED }
             val notOk = results.size - ok
@@ -95,7 +121,8 @@ class AnalysisWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
             Result.success()
         } catch (e: Exception) {
             val msg = if (e is AuthManager.NotSignedInException) e.message ?: "Conecte sua conta novamente." else (e.message ?: e.toString())
-            ctx.getSharedPreferences("analysis", Context.MODE_PRIVATE).edit().putString("error", msg).apply()
+            Notifications.cancelProgress(ctx)
+            prefs.edit().putString("error", msg).apply()
             Notifications.show(ctx, Notifications.ID_DONE, "A análise não terminou", "$msg Nada foi apagado.")
             Result.failure(workDataOf(K_ERROR to msg))
         }
@@ -108,11 +135,16 @@ class AnalysisWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(c
         const val K_TOTAL = "total"
         const val K_ERROR = "error"
 
+        /** Ao pausar no meio, mantém também os resultados ainda não revisitados nesta etapa. */
+        private fun leftovers(previous: Map<Long, Verdict>, done: Map<Long, Verdict>) =
+            previous.filterKeys { it !in done }.values
+
         fun store(ctx: Context) = ResultStore(File(ctx.filesDir, "analysis.tsv"))
 
         fun start(ctx: Context) {
             val s = Settings(ctx)
-            ctx.getSharedPreferences("analysis", Context.MODE_PRIVATE).edit().putString("error", null).apply()
+            ctx.getSharedPreferences("analysis", Context.MODE_PRIVATE).edit()
+                .putString("error", null).putLong("runStartedAt", System.currentTimeMillis()).apply()
             val req = OneTimeWorkRequestBuilder<AnalysisWorker>()
                 .setConstraints(
                     Constraints.Builder()

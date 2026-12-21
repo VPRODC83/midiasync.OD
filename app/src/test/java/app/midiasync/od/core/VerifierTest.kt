@@ -112,6 +112,30 @@ class VerifierTest {
         assertFalse("não confirmada", ResultStore.isStillValid(v.copy(status = Status.NOT_FOUND), f, now))
     }
 
+    @Test fun reuseWithinSameRun() {
+        val now = 10_000_000_000L
+        val run = now - 60_000
+        val f = local(1, "a.jpg", bytes(1))
+        val notFound = Verdict(1, f.uri, "p", f.size, f.modifiedSec, Status.NOT_FOUND, null, now - 1000)
+        assertTrue("resultado desta rodada", ResultStore.canReuse(notFound, f, now, run))
+        assertFalse("resultado de rodada anterior", ResultStore.canReuse(notFound.copy(checkedAtMillis = run - 1), f, now, run))
+        assertFalse("arquivo mudou", ResultStore.canReuse(notFound, f.copy(modifiedSec = 1), now, run))
+        val oldConfirmed = notFound.copy(status = Status.CONFIRMED, checkedAtMillis = run - 1)
+        assertTrue("confirmação válida de antes", ResultStore.canReuse(oldConfirmed, f, now, run))
+    }
+
+    @Test fun remoteCacheOnlyForSameRun() {
+        val dir = createTempDir()
+        val c = RemoteCache(java.io.File(dir, "r.tsv"))
+        val now = System.currentTimeMillis()
+        val list = listOf(RemoteFile("id1", "Álbum/2025/a.jpg", "a.jpg", 10, "abc="), RemoteFile("id2", "x/b.mp4", "b.mp4", 20, null))
+        c.save(now, list)
+        assertEquals(list, c.load(now, now))
+        assertEquals(null, c.load(now - 1, now))
+        c.clear(); assertEquals(null, c.load(now, now))
+        dir.deleteRecursively()
+    }
+
     @Test fun storeRoundTrip() {
         val dir = createTempDir()
         val s = ResultStore(java.io.File(dir, "a.tsv"))
